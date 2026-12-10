@@ -145,6 +145,13 @@
     </div>
 
     <button class="big start" id="startBtn">🎙️ 통역 시작</button>
+
+    <div class="card" id="recCard" hidden style="margin-top:14px">
+      <h2>📝 방금 통역한 녹음기록</h2>
+      <p id="recSummary"></p>
+      <button class="big save" id="saveLastBtn">📝 녹음기록 저장하기</button>
+      <button class="small-btn" id="pickDirBtn">📁 저장 폴더 다시 고르기</button>
+    </div>
   </section>
 
   <!-- 통역 중 화면 -->
@@ -165,7 +172,7 @@
       <div id="log"><div class="empty" id="empty">말씀하시면 여기에<br>원문과 통역 자막이 표시됩니다.</div></div>
     </div>
     <button class="big save" id="saveBtn">📝 녹음기록 저장하기</button>
-    <button class="big stop" id="stopBtn">■ 끝내기 (녹음기록 자동 저장)</button>
+    <button class="big stop" id="stopBtn">■ 끝내기</button>
   </section>
 
   <details>
@@ -370,9 +377,24 @@ function onMicChunk(pcm) {
 }
 
 // ===== 통역 음성 재생 (24kHz 16비트 PCM) =====
-function playPcm(b64) {
+// 소리 조각의 크기(0~1). 통역 모델은 말이 없을 때도 무음 조각을 계속 보내므로 이것으로 구분함
+const LOUD = 0.008;
+function partLevel(p) {
+  if (p._level !== undefined) return p._level;
+  const bytes = b64ToBytes(p.inlineData.data);
+  const pcm = new Int16Array(bytes.buffer, 0, bytes.byteLength >> 1);
+  let sq = 0, n = 0;
+  for (let i = 0; i < pcm.length; i += 4) { sq += pcm[i] * pcm[i]; n++; }
+  p._level = n ? Math.sqrt(sq / n) / 32768 : 0;
+  return p._level;
+}
+function isLoud(p) { return partLevel(p) > LOUD; }
+
+function playPcm(b64, loud) {
   if (!audioCtx) return;
   if (audioCtx.state !== 'running') { audioCtx.resume().catch(() => {}); }
+  // 무음 조각: 재생 대기열이 이미 0.3초 넘게 밀려 있으면 버려서 통역이 점점 늦어지지 않게 함
+  if (!loud && nextPlayTime - audioCtx.currentTime > 0.3) return;
   const bytes = b64ToBytes(b64);
   const pcm = new Int16Array(bytes.buffer, 0, bytes.byteLength >> 1);
   if (!pcm.length) return;
@@ -385,6 +407,11 @@ function playPcm(b64) {
   const wall = performance.now();
   let t = nextPlayTime;
   if (nextPlayTime < now + 0.02) {
+    if (!loud) {
+      // 무음은 미리 쌓지 않고 바로 재생 (끊김 계산에도 넣지 않음)
+      src.start(now); nextPlayTime = now + buf.duration;
+      return;
+    }
     if (lastChunkAt && wall - lastChunkAt < 800) {
       // 같은 문장인데 소리가 바닥남 → 끊김. 다음부터 조금 더 쌓아 둠
       prebuffer = Math.min(PRE_MAX, prebuffer + 0.05);
@@ -397,9 +424,10 @@ function playPcm(b64) {
     }
     t = now + prebuffer;
   }
-  lastChunkAt = wall;
   src.start(t); nextPlayTime = t + buf.duration;
-  // 되울림 방지: 남은 재생 시간 + 0.4초 동안만 막고, 최대 8초를 넘지 않게
+  if (!loud) return;
+  lastChunkAt = wall;
+  // 되울림 방지: 목소리가 있는 조각만, 남은 재생 시간 + 0.4초 동안 막고, 최대 8초를 넘지 않게
   const leftMs = Math.min(8000, (nextPlayTime - now) * 1000 + 400);
   gateUntil = Math.max(gateUntil, performance.now() + leftMs);
   if (++audioChunks === 1) diag('통역 음성 수신 시작');
@@ -463,10 +491,15 @@ function handleMessage(s, m) {
     scrollLog();
   }
 
-  const parts = (sc.modelTurn && sc.modelTurn.parts) || [];
-  const hasOutput = (sc.outputTranscription && sc.outputTranscription.text) || parts.some(p => p.inlineData && p.inlineData.data);
-  if (hasOutput && !mayOutput(s)) return;
-  if (hasOutput) activeUntil = performance.now() + 1500;
+  const parts = ((sc.modelTurn && sc.modelTurn.parts) || []).filter(p => p.inlineData && p.inlineData.data);
+  const hasText = !!(sc.outputTranscription && sc.outputTranscription.text);
+  const hasVoice = parts.some(isLoud);
+  if (hasText || hasVoice) {
+    if (!mayOutput(s)) return;
+    activeUntil = performance.now() + 1500;
+  } else if (parts.length && activeSession !== s) {
+    return;   // 무음 조각은 지금 말하는 통로의 것만 재생 (자연스러운 쉼 유지)
+  }
 
   // 통역 자막
   if (sc.outputTranscription && sc.outputTranscription.text) {
@@ -478,7 +511,7 @@ function handleMessage(s, m) {
     scrollLog();
   }
 
-  for (const p of parts) if (p.inlineData && p.inlineData.data) playPcm(p.inlineData.data);
+  for (const p of parts) playPcm(p.inlineData.data, isLoud(p));
 }
 
 // ===== Gemini Live Translate 연결 =====
@@ -521,7 +554,10 @@ function trackStats(s, m) {
   }
   if (sc.outputTranscription && sc.outputTranscription.text) { s.st.out++; s.pendingSince = 0; }
   const parts = (sc.modelTurn && sc.modelTurn.parts) || [];
-  for (const p of parts) if (p.inlineData && p.inlineData.data) { s.st.audio++; s.pendingSince = 0; }
+  for (const p of parts) {
+    if (!(p.inlineData && p.inlineData.data)) continue;
+    if (isLoud(p)) { s.st.audio++; s.pendingSince = 0; } else s.st.quiet = (s.st.quiet || 0) + 1;
+  }
 }
 function startWatchdog() {
   clearInterval(watchTimer);
@@ -536,9 +572,9 @@ function watchdog() {
     lastStatAt = now;
     diag('상태 · ' + sessions.map(s => {
       const st = s.st || { in: 0, out: 0, audio: 0 };
-      return `${s.label}${s.session ? '' : '(연결 안 됨)'} 인식 ${st.in} · 통역 ${st.out} · 음성 ${st.audio}`;
+      return `${s.label}${s.session ? '' : '(연결 안 됨)'} 인식 ${st.in} · 통역 ${st.out} · 음성 ${st.audio} · 무음 ${st.quiet || 0}`;
     }).join(' / ') + (gateOn ? ` · 되울림 방지 ${isPlaying() ? '작동 중' : '대기'}` : ''));
-    for (const s of sessions) s.st = { in: 0, out: 0, audio: 0 };
+    for (const s of sessions) s.st = { in: 0, out: 0, audio: 0, quiet: 0 };
   }
   // 말은 계속 인식되는데 10초 넘게 통역이 없으면 그 통로를 다시 연결
   for (const s of sessions) {
@@ -661,14 +697,15 @@ function showLive(isListener) {
   $('setup').hidden = true; $('live').hidden = false;
   $('info').hidden = true;
   $('saveBtn').hidden = false;
-  $('stopBtn').textContent = isListener ? '■ 나가기 (녹음기록 자동 저장)' : '■ 끝내기 (녹음기록 자동 저장)';
+  $('stopBtn').textContent = isListener ? '■ 나가기' : '■ 끝내기';
+  $('recCard').hidden = true; lastRec = null;
   $('roomBox').hidden = true; $('ttsBox').hidden = !isListener; $('meterBox').hidden = !!isListener;
   $('log').innerHTML = '<div class="empty" id="empty">' + (isListener ? '강사가 말하면 여기에<br>원문과 통역 자막이 표시됩니다.'
     : '말씀하시면 여기에<br>원문과 통역 자막이 표시됩니다.') + '</div>';
 }
 
 async function stopAll() {
-  if (rec) downloadRecord(true, rec);   // 끝낼 때 자동으로 텍스트 파일 내려받기 (새 내용이 있을 때만)
+  if (rec) offerLastRecord(rec);   // 자동 저장하지 않고, 설정 화면에 '녹음기록 저장하기' 버튼을 보여 줌
   rec = null;
   clearInterval(watchTimer); watchTimer = null;
   await stopLecture();
@@ -1032,11 +1069,14 @@ window.addEventListener('pagehide', () => {
 
 // =====================================================================
 // ===== 녹음기록 저장하기 =============================================
-// 원문과 통역 자막을 텍스트 파일(.txt)로 내 폰에 내려받습니다.
-// 문장이 끝나는 곳마다 줄을 바꿔서 읽기 쉽게 만듭니다.
+// 원문과 통역 자막을 마크다운(.md) 파일로 저장합니다.
+// · 안드로이드 크롬: 처음 한 번 고른 'Download_REC' 폴더에 바로 저장 (폴더는 기억해 둠)
+// · 그 밖의 브라우저: 평소처럼 '다운로드' 폴더로 내려받기
 // =====================================================================
-function newRecordId() { return 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
+const REC_DIR_NAME = 'Download_REC';
+let lastRec = null;
 
+function newRecordId() { return 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
 function showInfo(text) { const box = $('info'); box.textContent = text; box.hidden = false; }
 
 function pad2(n) { return String(n).padStart(2, '0'); }
@@ -1044,50 +1084,55 @@ function fmtTime(t) { const d = new Date(t); return `${pad2(d.getHours())}:${pad
 function fmtDate(t) { const d = new Date(t); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`; }
 function fmtFile(t) { const d = new Date(t); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}_${pad2(d.getHours())}${pad2(d.getMinutes())}`; }
 
-// 문장 끝(. ? ! 。 ？ ！)마다 줄을 바꿈. 소수점(3.5)처럼 뒤에 공백이 없는 마침표는 나누지 않음
+// 문장 끝(. ? ! 。 ？ ！)마다 나눔. 소수점(3.5)처럼 뒤에 공백이 없는 마침표는 나누지 않음
 function sentenceLines(text) {
   return (text || '')
-    .replace(/([.?!…])(["'”’)\]]*)\s+/g, '$1$2\n')
+    .replace(/(?<!\b[a-zA-Z]\.[a-zA-Z]|\b(?:Mr|Mrs|Ms|Dr|St|vs|etc|e\.g|i\.e))([.?!…])(["'”’)\]]*)\s+/g, '$1$2\n')
     .replace(/([。？！])(["'”’)\]」』]*)/g, '$1$2\n')
     .split('\n').map(x => x.trim()).filter(Boolean);
 }
+// 마크다운 기호가 문장 안에 있어도 모양이 깨지지 않게
+function mdSafe(t) { return t.replace(/([\\`*_#|<>\[\]])/g, '\\$1'); }
 
-const LINE = '────────────────────────────';
-
-function buildRecordText(r) {
+function buildRecordMd(r) {
   if (!r) return null;
   const out = [];
   let count = 0, kind = '';
-  const block = (head, parts) => {
+  const head = (title, info) => { out.push(`# ${title}`, '', ...info.map(x => `- ${x}`), '', '---'); };
+  // 한 덩어리: 소제목 + [원문]/[통역] 별로 문장마다 한 줄씩
+  const block = (title, parts) => {
     const body = parts.filter(([, t]) => t && t.trim());
     if (!body.length) return;
     count++;
-    out.push('', `■ ${head}`);
-    for (const [label, t] of body) { out.push(`[${label}]`, ...sentenceLines(t)); }
+    out.push('', `## ${title}`);
+    for (const [label, t] of body) {
+      out.push('', `**${label}**`, '');
+      for (const line of sentenceLines(t)) out.push(`- ${mdSafe(line)}`);
+    }
   };
 
   if (r.mode === 'conversation') {
     kind = '대화';
-    out.push(`실시간 통역 녹음기록 — 대화`, `날짜: ${fmtDate(r.startedAt)}`, `언어: ${langName(r.mine)} ⇄ ${langName(r.other)}`, LINE);
+    head('실시간 통역 녹음기록 — 대화', [`날짜: ${fmtDate(r.startedAt)}`, `언어: ${langName(r.mine)} ⇄ ${langName(r.other)}`]);
     for (const x of r.items) {
       const tag = x.b.owner ? x.b.tag.textContent : '';
-      block(`${fmtTime(x.at)}  ${tag}`.trim(), [['원문', x.b.origText], ['통역', x.b.transText]]);
+      block(tag ? `${fmtTime(x.at)} · ${tag}` : fmtTime(x.at), [['원문', x.b.origText], ['통역', x.b.transText]]);
     }
   } else if (r.mode === 'listen') {
     kind = '청취';
-    out.push(`실시간 통역 녹음기록 — 청취`, `날짜: ${fmtDate(r.startedAt)}`, `통역 언어: ${langName(r.mine)}`, LINE);
+    head('실시간 통역 녹음기록 — 청취', [`날짜: ${fmtDate(r.startedAt)}`, `통역 언어: ${langName(r.mine)}`]);
     for (const x of r.items) block(fmtTime(x.at), [['원문', x.b.origText], [`통역 · ${langName(r.mine)}`, x.b.transText]]);
   } else if (r.mode === 'lecture') {
     kind = '강의';
-    out.push(`실시간 통역 녹음기록 — 강의 (화자)`, `날짜: ${fmtDate(r.startedAt)}`, `방 코드: ${r.room}`,
-             `강의 언어: ${langName(r.lang)}`, `통역 언어: ${r.langs.length ? r.langs.map(langName).join(', ') : '없음'}`, LINE);
+    head('실시간 통역 녹음기록 — 강의 (화자)', [`날짜: ${fmtDate(r.startedAt)}`, `방 코드: ${r.room}`, `강의 언어: ${langName(r.lang)}`,
+         `통역 언어: ${r.langs.length ? r.langs.map(langName).join(', ') : '없음'}`]);
     for (const x of r.lineList) {
       block(fmtTime(+x.id.slice(1)), [[`원문 · ${langName(r.lang)}`, x.o], ...r.langs.map(l => [langName(l), (x.tr || {})[l]])]);
     }
   } else if (r.mode === 'lecture-listener') {
     kind = '강의';
-    out.push(`실시간 통역 녹음기록 — 강의 (청취)`, `날짜: ${fmtDate(r.startedAt)}`, `방 코드: ${r.room}`,
-             `강의 언어: ${langName(r.speakerLang)}`, `내 언어: ${langName(r.lang)}`, LINE);
+    head('실시간 통역 녹음기록 — 강의 (청취)', [`날짜: ${fmtDate(r.startedAt)}`, `방 코드: ${r.room}`,
+         `강의 언어: ${langName(r.speakerLang)}`, `내 언어: ${langName(r.lang)}`]);
     const ids = [...new Set([...Object.keys(r.orig || {}), ...Object.keys(r.tr || {})])].sort();
     for (const id of ids) {
       const o = (r.orig[id] && r.orig[id].o) || '';
@@ -1096,34 +1141,99 @@ function buildRecordText(r) {
     }
   }
   if (!count) return null;
-  out.push('', LINE, `총 ${count}개 · 만든 곳: 실시간 통역 앱`);
-  return { text: out.join('\n') + '\n', kind, count, filename: `녹음기록_${kind}_${fmtFile(r.startedAt)}.txt` };
+  out.push('', '---', '', `총 ${count}개 · 실시간 통역 앱에서 만듦`);
+  return { text: out.join('\n') + '\n', kind, count, filename: `녹음기록_${kind}_${fmtFile(r.startedAt)}.md` };
 }
 
-// 텍스트 파일 내려받기 (버튼을 누른 순간 바로 실행돼야 휴대폰에서 막히지 않음)
-function downloadRecord(auto, r) {
-  r = r || rec;
-  const data = buildRecordText(r);
-  if (!data) {
-    if (!auto) showInfo('아직 저장할 자막이 없습니다. 말씀하신 뒤 다시 눌러 주세요.');
+// ----- 저장 폴더(Download_REC) 기억하기: 브라우저 안의 작은 저장소(IndexedDB)에 폴더 정보를 보관 -----
+const canPickFolder = 'showDirectoryPicker' in window && (() => { try { return window.self === window.top; } catch { return false; } })();
+function idb(mode, fn) {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('live-interpreter', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('kv');
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const tx = req.result.transaction('kv', mode);
+      const r = fn(tx.objectStore('kv'));
+      tx.oncomplete = () => resolve(r && r.result);
+      tx.onerror = () => reject(tx.error);
+    };
+  });
+}
+const idbGet = k => idb('readonly', st => st.get(k)).catch(() => null);
+const idbSet = (k, v) => idb('readwrite', st => st.put(v, k)).catch(() => null);
+
+async function pickRecDir() {
+  showInfo(`폴더 선택 창에서 "${REC_DIR_NAME}" 폴더를 고르거나, 없으면 새로 만든 뒤 "이 폴더 사용"을 눌러 주세요.`);
+  let dir = await window.showDirectoryPicker({ id: 'download-rec', mode: 'readwrite', startIn: 'downloads' });
+  // 다른 폴더를 골랐다면 그 안에 Download_REC 폴더를 만들어 사용
+  if (dir.name !== REC_DIR_NAME) dir = await dir.getDirectoryHandle(REC_DIR_NAME, { create: true });
+  await idbSet('recDir', dir);
+  diag(`녹음기록 저장 폴더: ${dir.name}`);
+  return dir;
+}
+async function getRecDir() {
+  const saved = await idbGet('recDir');
+  if (saved) {
+    try {
+      let perm = await saved.queryPermission({ mode: 'readwrite' });
+      if (perm !== 'granted') perm = await saved.requestPermission({ mode: 'readwrite' });
+      if (perm === 'granted') return saved;
+    } catch (e) { diag('저장 폴더 권한 확인 실패: ' + e.message); }
+  }
+  return pickRecDir();
+}
+
+function downloadFallback(data, why) {
+  const blob = new Blob(['﻿' + data.text], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = data.filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  showInfo(`📝 녹음기록을 "다운로드" 폴더에 저장했습니다: ${data.filename} (${data.count}개)` + (why ? ` · ${why}` : ''));
+}
+
+async function saveRecordFile(r) {
+  const data = buildRecordMd(r);
+  if (!data) { showInfo('아직 저장할 자막이 없습니다. 말씀하신 뒤 다시 눌러 주세요.'); return; }
+  if (!canPickFolder) {
+    downloadFallback(data, `이 브라우저는 ${REC_DIR_NAME} 폴더 저장을 지원하지 않아 다운로드 폴더에 저장했습니다`);
+    diag(`녹음기록 다운로드: ${data.filename}`);
     return;
   }
-  if (auto && data.text === r.savedText) return;   // 이미 같은 내용을 받았으면 다시 받지 않음
   try {
-    const blob = new Blob(['﻿' + data.text], { type: 'text/plain;charset=utf-8' });   // 메모장에서도 한글이 깨지지 않게
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = data.filename;
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
-    r.savedText = data.text;
-    showInfo(`📝 녹음기록 파일을 내려받았습니다: ${data.filename} (${data.count}개). 폰의 "다운로드" 폴더에서 찾을 수 있습니다.`);
-    diag(`녹음기록 내려받기: ${data.filename}`);
+    const dir = await getRecDir();
+    const fh = await dir.getFileHandle(data.filename, { create: true });
+    const w = await fh.createWritable();
+    await w.write(new Blob([data.text], { type: 'text/markdown;charset=utf-8' }));
+    await w.close();
+    showInfo(`📝 녹음기록을 ${dir.name} 폴더에 저장했습니다: ${data.filename} (${data.count}개)`);
+    diag(`녹음기록 저장: ${dir.name}/${data.filename}`);
   } catch (e) {
-    showError('녹음기록 파일을 만들지 못했습니다: ' + e.message);
+    if (e.name === 'AbortError') { showInfo('폴더 선택을 취소했습니다. 다시 누르면 저장할 수 있습니다.'); return; }
+    diag('폴더 저장 실패: ' + e.message);
+    downloadFallback(data, '폴더에 저장하지 못해 다운로드 폴더에 저장했습니다');
   }
 }
-$('saveBtn').onclick = () => downloadRecord(false);
+
+// 끝낸 뒤: 설정 화면에 '방금 통역한 녹음기록' 카드를 보여 줌 (자동으로 저장하지 않음)
+function offerLastRecord(r) {
+  const data = buildRecordMd(r);
+  if (!data) return;
+  lastRec = r;
+  $('recSummary').textContent = `${data.kind} · ${fmtDate(r.startedAt)} · ${data.count}개 기록. 저장하려면 아래 버튼을 누르세요. ` +
+    (canPickFolder ? `파일은 ${REC_DIR_NAME} 폴더에 .md로 저장됩니다.` : '파일은 다운로드 폴더에 .md로 저장됩니다.');
+  $('pickDirBtn').hidden = !canPickFolder;
+  $('recCard').hidden = false;
+}
+
+$('saveBtn').onclick = () => saveRecordFile(rec);
+$('saveLastBtn').onclick = () => lastRec && saveRecordFile(lastRec);
+$('pickDirBtn').onclick = async () => {
+  try { const d = await pickRecDir(); showInfo(`앞으로 녹음기록은 ${d.name} 폴더에 저장됩니다.`); }
+  catch (e) { if (e.name !== 'AbortError') showError('폴더를 고르지 못했습니다: ' + e.message); else showInfo('폴더 선택을 취소했습니다.'); }
+};
 
 // 화면을 다시 켰을 때 화면 꺼짐 방지 다시 요청
 document.addEventListener('visibilitychange', async () => {
