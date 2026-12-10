@@ -142,6 +142,13 @@
       </div>
     </div>
 
+    <div class="card" id="passBox">
+      <label for="appPass" style="margin-top:0">🔑 앱 비밀번호</label>
+      <input id="appPass" type="password" autocomplete="current-password" placeholder="관리자에게 받은 비밀번호"
+             style="font-size:17px; letter-spacing:normal; text-align:left">
+      <p class="hint" style="margin-top:8px">한 번 입력하면 이 폰에 기억됩니다. 강의 듣기(청취자)는 비밀번호가 필요 없습니다.</p>
+    </div>
+
     <button class="big start" id="startBtn">🎙️ 통역 시작</button>
 
   </section>
@@ -230,6 +237,7 @@ let role = 'speaker';      // 강의 모드: speaker(화자) / listener(청취�
 function updateStartLabel() {
   $('startBtn').textContent = mode !== 'lecture' ? '🎙️ 통역 시작'
     : role === 'speaker' ? '📢 방 만들고 강의 시작' : '🎧 강의 듣기';
+  $('passBox').hidden = mode === 'lecture' && role === 'listener';
 }
 function selectMode(m) {
   mode = m;
@@ -284,10 +292,21 @@ function setStatus(text, kind) {
 }
 
 // ===== 토큰 받기 (Apps Script 토큰 서버) =====
+// ===== 앱 비밀번호 (서버의 APP_PASSCODE와 같아야 통역을 시작할 수 있음) =====
+$('appPass').value = store.get('appPass', '');
+$('appPass').addEventListener('change', () => store.set('appPass', $('appPass').value.trim()));
+
 async function getToken() {
-  const res = await fetch(TOKEN_URL + '?action=token');
+  const code = ($('appPass').value || '').trim();
+  const res = await fetch(TOKEN_URL + '?action=token&code=' + encodeURIComponent(code));
   const data = await res.json();
-  if (!data.ok) throw new Error(data.error || '토큰 발급 실패');
+  if (!data.ok) {
+    if (/비밀번호/.test(data.error || '')) {
+      $('appPass').value = ''; store.set('appPass', '');
+      throw new Error('앱 비밀번호가 맞지 않습니다. 시작 버튼 위 "🔑 앱 비밀번호" 칸에 다시 입력해 주세요.');
+    }
+    throw new Error(data.error || '토큰 발급 실패');
+  }
   return data.token.name;
 }
 
