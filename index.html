@@ -123,6 +123,20 @@
   .small-btn { border: 0; background: var(--fill); color: var(--accent); border-radius: 18px; padding: 9px 16px; font-size: 14px; font-weight: 600; }
   #ttsBox { background: var(--panel); border-radius: 14px; padding: 10px 14px; margin: 0 0 12px; border-top: 0; color: var(--text); font-size: 15px; justify-content: space-between; }
   #ttsBox span { order: -1; }
+  /* 3, 2, 1 카운트다운 */
+  .countdown { position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+    background: var(--bar); -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px); text-align: center; padding: 24px; }
+  .countdown .num { font-size: 120px; font-weight: 700; line-height: 1; color: var(--accent); letter-spacing: -2px; }
+  .countdown .num.go { font-size: 44px; color: var(--ok-text); letter-spacing: 0; }
+  .countdown .num.wait { font-size: 28px; color: var(--muted2); letter-spacing: 0; }
+  .countdown .sub { font-size: 16px; color: var(--muted); line-height: 1.5; }
+  .countdown .pop { animation: pop .35s ease-out; }
+  @keyframes pop { from { transform: scale(.7); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) { .countdown .pop { animation: none; } }
+  /* 짧은 알림 (강의하기: 새 언어 준비 중) */
+  .toast { position: fixed; left: 50%; top: calc(16px + env(safe-area-inset-top)); transform: translateX(-50%); z-index: 40;
+    background: var(--panel); color: var(--text); border-radius: 20px; padding: 10px 18px; font-size: 14px; font-weight: 600;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.15); max-width: calc(100% - 32px); }
   details { margin-top: 10px; }
   summary { color: var(--muted); font-size: 13px; padding: 8px 0; }
   #diag { white-space: pre-wrap; word-break: break-all; font-size: 11px; color: var(--muted);
@@ -136,6 +150,11 @@
   </header>
 
   <div id="error" class="msg err" hidden></div>
+  <div class="countdown" id="countdown" hidden role="status" aria-live="assertive">
+    <div class="num pop" id="cdNum">3</div>
+    <div class="sub" id="cdSub">통역을 준비하고 있어요.<br>숫자가 끝나면 말씀해 주세요.</div>
+  </div>
+  <div class="toast" id="toast" hidden role="status" aria-live="polite"></div>
 
   <!-- 설정 화면 -->
   <section id="setup">
@@ -436,10 +455,25 @@ function onMicChunk(pcm) {
   if (gateOn && isPlaying()) data = new Int16Array(pcm.length);
   const b64 = bytesToB64(new Uint8Array(data.buffer));
   for (const s of sessions) {
-    if (!s.session) continue;
-    try { s.session.sendRealtimeInput({ audio: { data: b64, mimeType: 'audio/pcm;rate=16000' } }); }
-    catch (e) { /* 재연결 중일 수 있음 */ }
+    if (s.session && s.ready) sendAudio(s, b64);
+    else {
+      // 아직 연결 준비 중: 최근 6초 분량을 모아 두었다가 준비되면 바로 보냄 (첫 말이 잘리지 않게)
+      (s.pending = s.pending || []).push(b64);
+      if (s.pending.length > 60) s.pending.shift();
+    }
   }
+}
+function sendAudio(s, b64) {
+  try { s.session.sendRealtimeInput({ audio: { data: b64, mimeType: 'audio/pcm;rate=16000' } }); }
+  catch (e) { /* 재연결 중일 수 있음 */ }
+}
+// 통로가 준비되면 모아 둔 소리를 보냄
+function markReady(s) {
+  if (s.ready) return;
+  s.ready = true;
+  const q = s.pending || []; s.pending = [];
+  if (q.length) diag(`${s.label}: 준비 중에 모아 둔 소리 ${(q.length / 10).toFixed(1)}초 전송`);
+  for (const b64 of q) sendAudio(s, b64);
 }
 
 // ===== 통역 음성 재생 (24kHz 16비트 PCM) =====
@@ -581,6 +615,7 @@ function handleMessage(s, m) {
 
 // ===== Gemini Live Translate 연결 =====
 async function connectSession(s) {
+  s.ready = false;
   const token = await getToken();
   const ai = new GoogleGenAI({ apiKey: token, httpOptions: { apiVersion: 'v1beta' } });
   s.session = await ai.live.connect({
@@ -593,17 +628,20 @@ async function connectSession(s) {
     },
     callbacks: {
       onopen: () => diag(`${s.label}: 연결됨`),
-      onmessage: m => { trackStats(s, m); s.onMessage ? s.onMessage(m) : handleMessage(s, m); },
+      onmessage: m => { if (m.setupComplete) markReady(s); trackStats(s, m); s.onMessage ? s.onMessage(m) : handleMessage(s, m); },
       onerror: e => diag(`${s.label}: 오류 ${(e && e.message) || e}`),
       onclose: e => {
         diag(`${s.label}: 연결 종료 (코드 ${e && e.code}${e && e.reason ? ', ' + e.reason : ''})`);
-        s.session = null;
+        s.session = null; s.ready = false;
         if (running && !s.closing && sessions.includes(s)) reconnect(s);
       }
     }
   });
   s.retry = 0;
   s.pendingSince = 0;
+  // 혹시 '준비 완료' 신호를 못 받더라도 1.5초 뒤에는 소리를 보내기 시작 (안전장치)
+  const mine = s.session;
+  setTimeout(() => { if (s.session === mine && !s.ready) { diag(`${s.label}: 준비 신호 없이 전송 시작`); markReady(s); } }, 1500);
 }
 
 // ===== 상태 기록과 멈춤 자동 복구 =====
@@ -676,6 +714,44 @@ function readyText() {
     : `듣는 중 · ${langName($('listenMine').value)}(으)로 통역`;
 }
 
+
+// ===== 3, 2, 1 카운트다운: 숫자는 3초, 실제로 연결이 끝나야 '말씀하세요' =====
+let cdTimer = null, cdStop = false;
+function setCd(text, cls, sub) {
+  const n = $('cdNum');
+  n.className = 'num ' + (cls || '');
+  void n.offsetWidth; n.classList.add('pop');   // 숫자가 바뀔 때마다 톡 튀어나오는 효과
+  n.textContent = text;
+  if (sub !== undefined) $('cdSub').innerHTML = sub;
+}
+function hideCountdown() { cdStop = true; clearTimeout(cdTimer); $('countdown').hidden = true; }
+// isReady: 모든 통로가 준비됐는지 알려 주는 함수
+async function runCountdown(isReady) {
+  cdStop = false;
+  $('countdown').hidden = false;
+  setCd('3', '', '통역을 준비하고 있어요.<br>숫자가 끝나면 말씀해 주세요.');
+  const wait = ms => new Promise(r => { cdTimer = setTimeout(r, ms); });
+  for (const n of ['2', '1']) { await wait(1000); if (cdStop) return; setCd(n); }
+  await wait(1000); if (cdStop) return;
+  const t0 = Date.now();
+  if (!isReady()) setCd('조금만 기다려 주세요…', 'wait', '인터넷 상태에 따라 몇 초 더 걸릴 수 있어요.');
+  while (!isReady()) {
+    await wait(150); if (cdStop) return;
+    if (Date.now() - t0 > 15000) { hideCountdown(); return; }   // 너무 오래 걸리면 그냥 닫음 (오류는 따로 안내)
+  }
+  setCd('말씀하세요', 'go', '지금부터 통역합니다.');
+  await wait(900); if (cdStop) return;
+  hideCountdown();
+}
+const allReady = () => sessions.length > 0 && sessions.every(s => s.ready);
+
+let toastTimer = null;
+function showToast(text, ms) {
+  const t = $('toast'); t.textContent = text; t.hidden = false;
+  clearTimeout(toastTimer);
+  if (ms) toastTimer = setTimeout(() => { t.hidden = true; }, ms);
+}
+
 // ===== 시작 / 종료 =====
 $('startBtn').onclick = async () => {
   showError('');
@@ -726,11 +802,12 @@ $('startBtn').onclick = async () => {
     }
     for (const s of sessions) Object.assign(s, { session: null, retry: 0, msgCount: 0, inLang: null, droppedNoted: false });
 
+    running = true;
+    runCountdown(allReady);
     setStatus('마이크 켜는 중…', 'wait');
     await startMic();
 
     setStatus('통역 서버에 연결 중…', 'wait');
-    running = true;
     await Promise.all(sessions.map(s => connectSession(s)));
     setStatus(readyText(), 'on');
     startWatchdog();
@@ -767,6 +844,7 @@ function showLive(isListener) {
 
 async function stopAll() {
   clearInterval(watchTimer); watchTimer = null;
+  hideCountdown(); $('toast').hidden = true;
   await stopLecture();
   running = false;
   for (const s of sessions) { try { s.session && s.session.close(); } catch {} s.session = null; }
@@ -905,10 +983,11 @@ async function startSpeaker() {
   sessions = [makeLectureSession(speakerBaseLang(lang))];
   sessions[0].base = true;
 
+  running = true;
+  runCountdown(allReady);
   setStatus('마이크 켜는 중…', 'wait');
   await startMic();
   setStatus('통역 서버에 연결 중…', 'wait');
-  running = true;
   await connectSession(sessions[0]);
 
   // 청취자 목록 실시간 확인
@@ -943,6 +1022,13 @@ async function syncLectureSessions() {
     const s = makeLectureSession(l);
     sessions.push(s);
     diag(`${langName(l)} 청취자 입장 → 통역 통로 추가`);
+    showToast(`${langName(l)} 통역 준비 중… 잠시 후 말씀해 주세요`);
+    const t0 = Date.now();
+    const iv = setInterval(() => {
+      if (!running || !sessions.includes(s)) { clearInterval(iv); return; }
+      if (s.ready) { clearInterval(iv); showToast(`${langName(l)} 통역 준비 완료`, 2500); }
+      else if (Date.now() - t0 > 20000) { clearInterval(iv); $('toast').hidden = true; }
+    }, 200);
     connectSession(s).catch(e => { diag(`${s.label}: 연결 실패 - ${e.message}`); reconnect(s); });
   }
   // 3분 넘게 필요 없는 통로는 닫음 (기본 통로는 유지)
