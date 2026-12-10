@@ -176,7 +176,7 @@ const GAP_MS = 2200;          // 이만큼 말이 멈추면 새 자막 말풍선
 const MAX_RETRY = 5;          // 연결이 끊겼을 때 자동 재연결 횟수
 const DB = 'https://live-interpreter-4d14a-default-rtdb.asia-southeast1.firebasedatabase.app';  // 강의 모드 자막 중계소
 const MAX_LANGS = 4;          // 강의 모드에서 동시에 통역할 최대 언어 수 (무료 한도 고려)
-const LISTENER_STALE_MS = 90 * 1000;   // 이 시간 동안 소식이 없는 청취자는 나간 것으로 봄
+const LISTENER_STALE_MS = 3 * 60 * 1000;   // 이 시간 동안 소식이 없는 청취자는 나간 것으로 봄
 
 const LANGS = [
   ['ko', '한국어'], ['en', '영어'], ['ja', '일본어'], ['zh-CN', '중국어(간체)'], ['zh-TW', '중국어(번체)'],
@@ -784,11 +784,11 @@ async function syncLectureSessions() {
     diag(`${langName(l)} 청취자 입장 → 통역 통로 추가`);
     connectSession(s).catch(e => { diag(`${s.label}: 연결 실패 - ${e.message}`); reconnect(s); });
   }
-  // 1분 넘게 필요 없는 통로는 닫음 (기본 통로는 유지)
+  // 3분 넘게 필요 없는 통로는 닫음 (기본 통로는 유지)
   for (const s of [...sessions]) {
     if (s.base || lec.need.has(s.target)) { s.unusedSince = 0; continue; }
     if (!s.unusedSince) s.unusedSince = now;
-    if (now - s.unusedSince > 60000) {
+    if (now - s.unusedSince > 3 * 60000) {
       s.closing = true;
       sessions = sessions.filter(x => x !== s);
       try { s.session && s.session.close(); } catch {}
@@ -825,8 +825,9 @@ function handleLectureMessage(s, m) {
     lecQueue(`lines/${lec.curLine.id}`, { o: lec.curLine.o.trim(), ts: now });
   }
 
-  // 통역문: 이 언어를 듣는 청취자가 있을 때만 중계 (화자 폰에서는 소리를 내지 않음)
-  if (sc.outputTranscription && sc.outputTranscription.text && lec.need.has(s.target)) {
+  // 통역문: 열려 있는 통로의 통역은 모두 중계 (청취자 신호가 잠시 끊겨도 자막이 멈추지 않도록)
+  // 화자 폰에서는 소리를 내지 않음
+  if (sc.outputTranscription && sc.outputTranscription.text) {
     if (s.inLang && sameLang(s.inLang, s.target)) return;
     if (!s.lineId || now - s.lastOut > GAP_MS * 1.5 || !lec.lines[s.lineId]) {
       const start = s.lineId ? lec.order.indexOf(s.lineId) + 1 : Math.max(0, lec.order.length - 1);
@@ -871,6 +872,7 @@ async function joinAsListener() {
   running = true;
 
   const beat = () => fbPut(`rooms/${code}/listeners/${id}`, { lang, ts: Date.now() }).catch(e => diag('입장 신호 실패: ' + e.message));
+  lec.beat = beat;
   await beat();
   lec.timers.push(setInterval(beat, 30000));
 
@@ -956,6 +958,7 @@ window.addEventListener('pagehide', () => {
 
 // 화면을 다시 켰을 때 화면 꺼짐 방지 다시 요청
 document.addEventListener('visibilitychange', async () => {
+  if (running && document.visibilityState === 'visible' && lec && lec.beat) lec.beat();   // 청취자: 화면을 다시 켜면 바로 신호
   if (running && document.visibilityState === 'visible') {
     try { audioCtx && audioCtx.state !== 'running' && await audioCtx.resume(); } catch {}
     try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
