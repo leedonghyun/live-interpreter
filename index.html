@@ -495,7 +495,7 @@ async function connectSession(s) {
     },
     callbacks: {
       onopen: () => diag(`${s.label}: 연결됨`),
-      onmessage: m => (s.onMessage ? s.onMessage(m) : handleMessage(s, m)),
+      onmessage: m => { trackStats(s, m); s.onMessage ? s.onMessage(m) : handleMessage(s, m); },
       onerror: e => diag(`${s.label}: 오류 ${(e && e.message) || e}`),
       onclose: e => {
         diag(`${s.label}: 연결 종료 (코드 ${e && e.code}${e && e.reason ? ', ' + e.reason : ''})`);
@@ -505,6 +505,52 @@ async function connectSession(s) {
     }
   });
   s.retry = 0;
+  s.pendingSince = 0;
+}
+
+// ===== 상태 기록과 멈춤 자동 복구 =====
+let watchTimer = null, lastStatAt = 0;
+function trackStats(s, m) {
+  const sc = m.serverContent;
+  if (!sc) return;
+  s.st = s.st || { in: 0, out: 0, audio: 0 };
+  const now = Date.now();
+  if (sc.inputTranscription && sc.inputTranscription.text) {
+    s.st.in++; s.lastInAt = now;
+    if (!s.pendingSince) s.pendingSince = now;   // 통역을 기다리기 시작한 시각
+  }
+  if (sc.outputTranscription && sc.outputTranscription.text) { s.st.out++; s.pendingSince = 0; }
+  const parts = (sc.modelTurn && sc.modelTurn.parts) || [];
+  for (const p of parts) if (p.inlineData && p.inlineData.data) { s.st.audio++; s.pendingSince = 0; }
+}
+function startWatchdog() {
+  clearInterval(watchTimer);
+  lastStatAt = Date.now();
+  watchTimer = setInterval(watchdog, 2000);
+}
+function watchdog() {
+  if (!running) return;
+  const now = Date.now();
+  // 10초마다 각 통로가 받은 말 인식/통역/음성 개수 기록
+  if (now - lastStatAt >= 10000) {
+    lastStatAt = now;
+    diag('상태 · ' + sessions.map(s => {
+      const st = s.st || { in: 0, out: 0, audio: 0 };
+      return `${s.label}${s.session ? '' : '(연결 안 됨)'} 인식 ${st.in} · 통역 ${st.out} · 음성 ${st.audio}`;
+    }).join(' / ') + (gateOn ? ` · 되울림 방지 ${isPlaying() ? '작동 중' : '대기'}` : ''));
+    for (const s of sessions) s.st = { in: 0, out: 0, audio: 0 };
+  }
+  // 말은 계속 인식되는데 10초 넘게 통역이 없으면 그 통로를 다시 연결
+  for (const s of sessions) {
+    if (!s.session || s.reconnecting) continue;
+    const shouldTranslate = s.inLang && !sameLang(s.inLang, s.target);
+    if (shouldTranslate && s.pendingSince && now - s.pendingSince > 10000
+        && now - (s.lastInAt || 0) < 3000 && now - (s.lastKick || 0) > 30000) {
+      s.lastKick = now; s.pendingSince = 0;
+      diag(`${s.label}: 10초 넘게 통역이 없어 다시 연결합니다`);
+      try { s.session.close(); } catch {}
+    }
+  }
 }
 
 async function reconnect(s) {
@@ -589,6 +635,7 @@ $('startBtn').onclick = async () => {
     running = true;
     await Promise.all(sessions.map(s => connectSession(s)));
     setStatus(readyText(), 'on');
+    startWatchdog();
 
     try { wakeLock = await navigator.wakeLock.request('screen'); } catch { /* 지원 안 하면 무시 */ }
   } catch (e) {
@@ -623,6 +670,7 @@ function showLive(isListener) {
 async function stopAll() {
   if (rec) downloadRecord(true, rec);   // 끝낼 때 자동으로 텍스트 파일 내려받기 (새 내용이 있을 때만)
   rec = null;
+  clearInterval(watchTimer); watchTimer = null;
   await stopLecture();
   running = false;
   for (const s of sessions) { try { s.session && s.session.close(); } catch {} s.session = null; }
@@ -772,6 +820,7 @@ async function startSpeaker() {
   fbStream(`rooms/${code}/listeners`, (kind, msg) => { applyChange(lec.listeners, kind, msg); syncLectureSessions(); });
   lec.timers.push(setInterval(syncLectureSessions, 10000));
   setStatus(readyText(), 'on');
+  startWatchdog();
   try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
 }
 
