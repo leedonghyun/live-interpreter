@@ -38,6 +38,9 @@
   .big { width: 100%; border: 0; border-radius: 14px; padding: 18px; font-size: 18px; font-weight: 700; }
   .start { background: var(--accent); color: #0b1120; }
   .stop { background: var(--danger); color: #1f0a0a; }
+  .save { background: var(--panel); color: var(--text); border: 1px solid var(--line); margin-bottom: 10px; font-size: 16px; }
+  .msg.ok { background: rgba(74,222,128,.12); color: #bbf7d0; border: 1px solid rgba(74,222,128,.4); }
+  .msg.ok a { color: #86efac; font-weight: 700; }
   .big:disabled { opacity: .5; }
   [hidden] { display: none !important; }
   .status { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--muted); margin-bottom: 10px; }
@@ -82,6 +85,7 @@
   </header>
 
   <div id="error" class="msg err" hidden></div>
+  <div id="info" class="msg ok" hidden></div>
 
   <!-- 설정 화면 -->
   <section id="setup">
@@ -160,7 +164,8 @@
       </label>
       <div id="log"><div class="empty" id="empty">말씀하시면 여기에<br>원문과 통역 자막이 표시됩니다.</div></div>
     </div>
-    <button class="big stop" id="stopBtn">■ 통역 끝내기</button>
+    <button class="big save" id="saveBtn">📝 녹음기록 저장하기</button>
+    <button class="big stop" id="stopBtn">■ 끝내기 (녹음기록 자동 저장)</button>
   </section>
 
   <details>
@@ -272,6 +277,7 @@ let prebuffer = PRE_MIN;
 let lastChunkAt = 0;       // 마지막 소리 조각이 도착한 실제 시각
 let underrunThisRun = false;
 let wakeLock = null;
+let rec = null;            // 녹음기록 (대화·청취·강의 화자)
 
 function setStatus(text, kind) {
   $('statusText').textContent = text;
@@ -426,8 +432,10 @@ function newBubble() {
   el.className = 'bubble';
   el.innerHTML = `<div class="tag">인식 중…</div><div class="orig"></div><div class="trans"></div>`;
   $('log').appendChild(el);
-  return { el, tag: el.querySelector('.tag'), orig: el.querySelector('.orig'), trans: el.querySelector('.trans'),
-           origText: '', transText: '', owner: null, lastOut: 0 };
+  const b = { el, tag: el.querySelector('.tag'), orig: el.querySelector('.orig'), trans: el.querySelector('.trans'),
+              origText: '', transText: '', owner: null, lastOut: 0 };
+  if (rec && rec.items) rec.items.push({ at: Date.now(), b });
+  return b;
 }
 function scrollLog() { const l = $('log'); l.scrollTop = l.scrollHeight; }
 
@@ -546,6 +554,8 @@ $('startBtn').onclick = async () => {
 
   // 휴대폰에서 소리가 나도록, 버튼을 누른 바로 그 순간 오디오를 준비합니다.
   makeAudio();
+  rec = { id: newRecordId(), mode, startedAt: Date.now(), items: [],
+          target: mode === 'listen' ? $('listenMine').value : null };
   nextPlayTime = 0; gateUntil = 0; cur = null; lastInputAt = 0; audioChunks = 0; activeSession = null; activeUntil = 0; prebuffer = PRE_MIN; lastChunkAt = 0; underrunThisRun = false;
 
   $('startBtn').disabled = true;
@@ -601,12 +611,17 @@ function makeAudio() {
 
 function showLive(isListener) {
   $('setup').hidden = true; $('live').hidden = false;
+  $('info').hidden = true;
+  $('saveBtn').hidden = !!isListener;
+  $('stopBtn').textContent = isListener ? '■ 나가기' : '■ 끝내기 (녹음기록 자동 저장)';
   $('roomBox').hidden = true; $('ttsBox').hidden = !isListener; $('meterBox').hidden = !!isListener;
   $('log').innerHTML = '<div class="empty" id="empty">' + (isListener ? '강사가 말하면 여기에<br>원문과 통역 자막이 표시됩니다.'
     : '말씀하시면 여기에<br>원문과 통역 자막이 표시됩니다.') + '</div>';
 }
 
 async function stopAll() {
+  if (rec) { const r = rec; saveRecord(true, r); }   // 끝낼 때 자동 저장 (새 내용이 있을 때만)
+  rec = null;
   await stopLecture();
   running = false;
   for (const s of sessions) { try { s.session && s.session.close(); } catch {} s.session = null; }
@@ -736,6 +751,7 @@ async function startSpeaker() {
 
   lec = { role: 'speaker', room: code, lang, streams: [], timers: [], pending: {}, flushTimer: null,
           order: [], lines: {}, curLine: null, lastInputAt: 0, listeners: {}, need: new Set() };
+  rec = { id: newRecordId(), mode: 'lecture', startedAt: Date.now(), lang, room: code, lineList: [], langs: [] };
   diag(`강의방 ${code} 만듦 (강의 언어: ${langName(lang)})`);
   $('roomBox').hidden = false; $('roomCode').textContent = code;
 
@@ -816,6 +832,7 @@ function handleLectureMessage(s, m) {
       lec.curLine = { id, o: '', bubble: newBubble() };
       lec.curLine.bubble.tag.textContent = '원문';
       lec.order.push(id); lec.lines[id] = lec.curLine;
+      if (rec && rec.lineList) rec.lineList.push(lec.curLine);
       if (lec.order.length > 200) delete lec.lines[lec.order.shift()];
     }
     lec.curLine.o += sc.inputTranscription.text;
@@ -847,7 +864,11 @@ function handleLectureMessage(s, m) {
     s.trText += sc.outputTranscription.text;
     s.lastOut = now;
     const line = lec.lines[s.lineId];
-    if (line) line['tr_' + s.target] = true;
+    if (line) {
+      line['tr_' + s.target] = true;
+      (line.tr = line.tr || {})[s.target] = s.trText.trim();
+      if (rec && rec.langs && !rec.langs.includes(s.target)) rec.langs.push(s.target);
+    }
     lecQueue(`tr/${s.target}/${s.lineId}`, { t: s.trText.trim(), ts: now });
   }
 }
@@ -955,6 +976,87 @@ window.addEventListener('pagehide', () => {
   if (lec.role === 'speaker') fbBeacon(`rooms/${lec.room}/meta/active`, 'PUT', false);
   else fbBeacon(`rooms/${lec.room}/listeners/${lec.listenerId}`, 'DELETE');
 });
+
+
+// =====================================================================
+// ===== 녹음기록 저장하기 =============================================
+// 원문과 통역 자막을 "실시간 통역" 폴더의 Google 시트로 저장합니다.
+// 같은 통역을 여러 번 저장하면 같은 시트를 최신 내용으로 덮어씁니다.
+// =====================================================================
+function newRecordId() { return 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
+
+function showInfo(text, url) {
+  const box = $('info');
+  box.textContent = text + ' ';
+  if (url) {
+    const a = document.createElement('a');
+    a.href = url; a.target = '_blank'; a.rel = 'noopener'; a.textContent = '시트 열기 →';
+    box.appendChild(a);
+  }
+  box.hidden = false;
+}
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+function fmtTime(t) { const d = new Date(t); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`; }
+function fmtStamp(t) { const d = new Date(t); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}${pad2(d.getMinutes())}`; }
+
+function buildRecord(r) {
+  if (!r) return null;
+  const modeName = { conversation: '대화', listen: '청취', lecture: '강의' }[r.mode] || r.mode;
+  let title, columns, rows;
+  if (r.mode === 'lecture') {
+    title = `녹음기록_${fmtStamp(r.startedAt)}_강의_${r.room}번방`;
+    columns = ['시각', `원문(${langName(r.lang)})`, ...r.langs.map(l => langName(l))];
+    rows = r.lineList.filter(x => x.o && x.o.trim())
+      .map(x => [fmtTime(+x.id.slice(1)), x.o.trim(), ...r.langs.map(l => ((x.tr || {})[l]) || '')]);
+  } else {
+    const items = r.items.filter(x => (x.b.origText || '').trim() || (x.b.transText || '').trim());
+    if (r.mode === 'conversation') {
+      title = `녹음기록_${fmtStamp(r.startedAt)}_대화`;
+      columns = ['시각', '구분', '원문', '통역'];
+      rows = items.map(x => [fmtTime(x.at), x.b.owner ? x.b.tag.textContent : '', x.b.origText.trim(), x.b.transText.trim()]);
+    } else {
+      title = `녹음기록_${fmtStamp(r.startedAt)}_청취`;
+      columns = ['시각', '원문', `통역(${langName(r.target)})`];
+      rows = items.map(x => [fmtTime(x.at), x.b.origText.trim(), x.b.transText.trim()]);
+    }
+  }
+  return { title, columns, rows, modeName };
+}
+
+async function saveRecord(auto, r) {
+  r = r || rec;
+  const data = buildRecord(r);
+  if (!data || !data.rows.length) {
+    if (!auto) showInfo('아직 저장할 자막이 없습니다. 말씀하신 뒤 다시 눌러 주세요.');
+    return;
+  }
+  const sig = JSON.stringify(data.rows);
+  if (sig === r.savedSig) {
+    if (!auto) showInfo(`이미 최신 내용으로 저장돼 있습니다 (${data.rows.length}줄).`, r.url);
+    return;
+  }
+  const btn = $('saveBtn');
+  btn.disabled = true; btn.textContent = '저장 중…';
+  if (auto) showInfo('녹음기록을 저장하는 중입니다…');
+  try {
+    const res = await fetch(TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },   // 이렇게 보내야 브라우저 사전 확인 없이 바로 전송됨
+      body: JSON.stringify({ action: 'saveRecord', id: r.id, title: data.title, columns: data.columns, rows: data.rows })
+    });
+    const out = await res.json();
+    if (!out.ok) throw new Error(out.error || '저장 실패');
+    r.savedSig = sig; r.url = out.url;
+    showInfo(`📝 녹음기록을 저장했습니다 (${data.modeName}, ${out.rows}줄). Drive "실시간 통역" 폴더에 있습니다.`, out.url);
+    diag(`녹음기록 저장 완료: ${out.rows}줄`);
+  } catch (e) {
+    showError('녹음기록 저장에 실패했습니다: ' + e.message);
+  } finally {
+    btn.disabled = false; btn.textContent = '📝 녹음기록 저장하기';
+  }
+}
+$('saveBtn').onclick = () => saveRecord(false);
 
 // 화면을 다시 켰을 때 화면 꺼짐 방지 다시 요청
 document.addEventListener('visibilitychange', async () => {
