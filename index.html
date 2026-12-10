@@ -199,6 +199,13 @@ let gateOn = false;
 let cur = null;            // 지금 채우는 자막 말풍선
 let lastInputAt = 0;
 let audioChunks = 0;
+let activeSession = null;  // 지금 소리를 내는 통역 통로 (한 번에 하나만)
+let activeUntil = 0;
+// 미리 쌓아 둘 소리 길이(초): 0.1초에서 시작해 끊기면 늘리고, 매끄러우면 다시 줄임
+const PRE_MIN = 0.1, PRE_MAX = 0.4;
+let prebuffer = PRE_MIN;
+let lastChunkAt = 0;       // 마지막 소리 조각이 도착한 실제 시각
+let underrunThisRun = false;
 let wakeLock = null;
 
 function setStatus(text, kind) {
@@ -303,12 +310,47 @@ function playPcm(b64) {
   for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
   const src = audioCtx.createBufferSource();
   src.buffer = buf; src.connect(audioCtx.destination);
-  const t = Math.max(audioCtx.currentTime + 0.05, nextPlayTime);
+  const now = audioCtx.currentTime;
+  const wall = performance.now();
+  let t = nextPlayTime;
+  if (nextPlayTime < now + 0.02) {
+    if (lastChunkAt && wall - lastChunkAt < 800) {
+      // 같은 문장인데 소리가 바닥남 → 끊김. 다음부터 조금 더 쌓아 둠
+      prebuffer = Math.min(PRE_MAX, prebuffer + 0.05);
+      underrunThisRun = true;
+      diag(`소리 끊김 감지 → 미리 쌓는 시간 ${prebuffer.toFixed(2)}초로 늘림`);
+    } else {
+      // 새 문장 시작. 지난 문장이 매끄러웠으면 조금 줄임
+      if (!underrunThisRun && prebuffer > PRE_MIN) prebuffer = Math.max(PRE_MIN, prebuffer - 0.02);
+      underrunThisRun = false;
+    }
+    t = now + prebuffer;
+  }
+  lastChunkAt = wall;
   src.start(t); nextPlayTime = t + buf.duration;
   // 되울림 방지: 남은 재생 시간 + 0.4초 동안만 막고, 최대 8초를 넘지 않게
-  const leftMs = Math.min(8000, (nextPlayTime - audioCtx.currentTime) * 1000 + 400);
+  const leftMs = Math.min(8000, (nextPlayTime - now) * 1000 + 400);
   gateUntil = Math.max(gateUntil, performance.now() + leftMs);
   if (++audioChunks === 1) diag('통역 음성 수신 시작');
+}
+
+// 언어 코드 비교 (en-US 와 en 은 같은 언어로 봄)
+function sameLang(a, b) {
+  if (!a || !b) return false;
+  return a.toLowerCase().split(/[-_]/)[0] === b.toLowerCase().split(/[-_]/)[0];
+}
+
+// 이 통로의 통역을 내보내도 되는지: 말한 언어로 다시 통역하는 통로, 다른 통로가 말하는 중이면 막음
+function mayOutput(s) {
+  if (s.inLang && sameLang(s.inLang, s.target)) {
+    if (!s.droppedNoted) { diag(`${s.label}: 같은 언어(${s.inLang}) 출력은 건너뜀`); s.droppedNoted = true; }
+    return false;
+  }
+  const nowMs = performance.now();
+  if (activeSession && activeSession !== s && nowMs < activeUntil) return false;
+  activeSession = s;
+  activeUntil = nowMs + 1500;
+  return true;
 }
 
 // ===== 자막 말풍선 =====
@@ -330,6 +372,15 @@ function handleMessage(s, m) {
   const now = Date.now();
   if (s.msgCount++ < 3) diag(`${s.label}: 메시지 ${Object.keys(sc).join(', ')}`);
 
+  if (sc.interrupted) diag(`${s.label}: 통역 중단 신호`);
+
+  // 감지된 말한 언어 기록
+  if (sc.inputTranscription && sc.inputTranscription.languageCode && sc.inputTranscription.languageCode !== s.inLang) {
+    s.inLang = sc.inputTranscription.languageCode;
+    s.droppedNoted = false;
+    if (s === sessions[0]) diag('감지된 언어: ' + s.inLang);
+  }
+
   // 원문 자막: 모든 세션이 같은 소리를 들으므로 첫 번째 세션 것만 사용
   if (sc.inputTranscription && sc.inputTranscription.text && s === sessions[0]) {
     if (!cur || now - lastInputAt > GAP_MS) cur = newBubble();
@@ -338,6 +389,11 @@ function handleMessage(s, m) {
     lastInputAt = now;
     scrollLog();
   }
+
+  const parts = (sc.modelTurn && sc.modelTurn.parts) || [];
+  const hasOutput = (sc.outputTranscription && sc.outputTranscription.text) || parts.some(p => p.inlineData && p.inlineData.data);
+  if (hasOutput && !mayOutput(s)) return;
+  if (hasOutput) activeUntil = performance.now() + 1500;
 
   // 통역 자막
   if (sc.outputTranscription && sc.outputTranscription.text) {
@@ -349,9 +405,6 @@ function handleMessage(s, m) {
     scrollLog();
   }
 
-  if (sc.interrupted) diag(`${s.label}: 통역 중단 신호`);
-
-  const parts = (sc.modelTurn && sc.modelTurn.parts) || [];
   for (const p of parts) if (p.inlineData && p.inlineData.data) playPcm(p.inlineData.data);
 }
 
@@ -421,7 +474,7 @@ $('startBtn').onclick = async () => {
     diag('오디오 상태: ' + audioCtx.state);
     if (running && audioCtx.state !== 'running' && audioCtx.state !== 'closed') audioCtx.resume().catch(() => {});
   };
-  nextPlayTime = 0; gateUntil = 0; cur = null; lastInputAt = 0; audioChunks = 0;
+  nextPlayTime = 0; gateUntil = 0; cur = null; lastInputAt = 0; audioChunks = 0; activeSession = null; activeUntil = 0; prebuffer = PRE_MIN; lastChunkAt = 0; underrunThisRun = false;
 
   $('startBtn').disabled = true;
   $('setup').hidden = true; $('live').hidden = false;
@@ -445,7 +498,7 @@ $('startBtn').onclick = async () => {
       gateOn = false;
       sessions = [{ label: `→${langName(mine)}`, target: mine, side: 'them', tag: `화자 → ${langName(mine)}` }];
     }
-    for (const s of sessions) Object.assign(s, { session: null, retry: 0, msgCount: 0 });
+    for (const s of sessions) Object.assign(s, { session: null, retry: 0, msgCount: 0, inLang: null, droppedNoted: false });
 
     setStatus('마이크 켜는 중…', 'wait');
     await startMic();
