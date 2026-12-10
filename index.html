@@ -192,9 +192,13 @@ const sdkReady = import('https://cdn.jsdelivr.net/npm/@google/genai@3.9.0/+esm')
 // ===== 상태 =====
 let running = false;
 let sessions = [];
-let micCtx = null, playCtx = null, stream = null, workletNode = null;
-let nextPlayTime = 0;
+let audioCtx = null, stream = null, workletNode = null;   // 마이크와 재생이 오디오 엔진 하나를 같이 씀
+let nextPlayTime = 0;      // 오디오 엔진 시계 기준, 다음 통역 음성을 이어 붙일 시각
+let gateUntil = 0;         // 실제 시계(performance.now) 기준, 이 시각까지 마이크 대신 무음 전송
 let gateOn = false;
+let cur = null;            // 지금 채우는 자막 말풍선
+let lastInputAt = 0;
+let audioChunks = 0;
 let wakeLock = null;
 
 function setStatus(text, kind) {
@@ -246,13 +250,13 @@ async function startMic() {
     audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
   });
   const url = URL.createObjectURL(new Blob([WORKLET_CODE], { type: 'application/javascript' }));
-  await micCtx.audioWorklet.addModule(url);
-  const src = micCtx.createMediaStreamSource(stream);
-  workletNode = new AudioWorkletNode(micCtx, 'pcm16-downsampler');
+  await audioCtx.audioWorklet.addModule(url);
+  const src = audioCtx.createMediaStreamSource(stream);
+  workletNode = new AudioWorkletNode(audioCtx, 'pcm16-downsampler');
   workletNode.port.onmessage = e => onMicChunk(new Int16Array(e.data));
-  const mute = micCtx.createGain(); mute.gain.value = 0;
-  src.connect(workletNode); workletNode.connect(mute); mute.connect(micCtx.destination);
-  diag(`마이크 시작 (원래 ${micCtx.sampleRate}Hz → 16000Hz로 변환)`);
+  const mute = audioCtx.createGain(); mute.gain.value = 0;
+  src.connect(workletNode); workletNode.connect(mute); mute.connect(audioCtx.destination);
+  diag(`마이크 시작 (원래 ${audioCtx.sampleRate}Hz → 16000Hz로 변환)`);
 }
 
 function bytesToB64(bytes) {
@@ -266,7 +270,8 @@ function b64ToBytes(b64) {
   return out;
 }
 
-function isPlaying() { return playCtx && playCtx.currentTime < nextPlayTime + 0.3; }
+// 실제 시계로 판단하므로, 휴대폰이 오디오를 잠시 멈춰도 마이크가 계속 막히지 않습니다.
+function isPlaying() { return performance.now() < gateUntil; }
 
 function onMicChunk(pcm) {
   // 소리 크기 표시
@@ -288,28 +293,34 @@ function onMicChunk(pcm) {
 
 // ===== 통역 음성 재생 (24kHz 16비트 PCM) =====
 function playPcm(b64) {
+  if (!audioCtx) return;
+  if (audioCtx.state !== 'running') { audioCtx.resume().catch(() => {}); }
   const bytes = b64ToBytes(b64);
   const pcm = new Int16Array(bytes.buffer, 0, bytes.byteLength >> 1);
   if (!pcm.length) return;
-  const buf = playCtx.createBuffer(1, pcm.length, 24000);
+  const buf = audioCtx.createBuffer(1, pcm.length, 24000);
   const ch = buf.getChannelData(0);
   for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
-  const src = playCtx.createBufferSource();
-  src.buffer = buf; src.connect(playCtx.destination);
-  const t = Math.max(playCtx.currentTime + 0.05, nextPlayTime);
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf; src.connect(audioCtx.destination);
+  const t = Math.max(audioCtx.currentTime + 0.05, nextPlayTime);
   src.start(t); nextPlayTime = t + buf.duration;
+  // 되울림 방지: 남은 재생 시간 + 0.4초 동안만 막고, 최대 8초를 넘지 않게
+  const leftMs = Math.min(8000, (nextPlayTime - audioCtx.currentTime) * 1000 + 400);
+  gateUntil = Math.max(gateUntil, performance.now() + leftMs);
+  if (++audioChunks === 1) diag('통역 음성 수신 시작');
 }
 
 // ===== 자막 말풍선 =====
-function newBubble(s) {
+// 말을 시작하면 원문 자막이 바로 나오고, 통역 결과가 오면 같은 말풍선에 이어서 표시됩니다.
+function newBubble() {
   $('empty') && $('empty').remove();
   const el = document.createElement('div');
-  el.className = 'bubble ' + s.side;
-  el.innerHTML = `<div class="tag"></div><div class="orig"></div><div class="trans"></div>`;
-  el.querySelector('.tag').textContent = s.tag;
+  el.className = 'bubble';
+  el.innerHTML = `<div class="tag">인식 중…</div><div class="orig"></div><div class="trans"></div>`;
   $('log').appendChild(el);
-  const b = { el, orig: el.querySelector('.orig'), trans: el.querySelector('.trans'), text: '' };
-  return b;
+  return { el, tag: el.querySelector('.tag'), orig: el.querySelector('.orig'), trans: el.querySelector('.trans'),
+           origText: '', transText: '', owner: null, lastOut: 0 };
 }
 function scrollLog() { const l = $('log'); l.scrollTop = l.scrollHeight; }
 
@@ -317,22 +328,28 @@ function handleMessage(s, m) {
   const sc = m.serverContent;
   if (!sc) return;
   const now = Date.now();
+  if (s.msgCount++ < 3) diag(`${s.label}: 메시지 ${Object.keys(sc).join(', ')}`);
 
-  if (sc.inputTranscription && sc.inputTranscription.text) {
-    if (now - s.lastIn > GAP_MS) { s.pendingOrig = ''; s.bubble = null; }
-    s.pendingOrig += sc.inputTranscription.text;
-    s.lastIn = now;
-    if (s.bubble) { s.bubble.orig.textContent = s.pendingOrig.trim(); scrollLog(); }
-  }
-
-  if (sc.outputTranscription && sc.outputTranscription.text) {
-    if (!s.bubble || now - s.lastOut > GAP_MS * 2) s.bubble = newBubble(s);
-    s.bubble.text += sc.outputTranscription.text;
-    s.bubble.trans.textContent = s.bubble.text.trim();
-    s.bubble.orig.textContent = s.pendingOrig.trim();
-    s.lastOut = now;
+  // 원문 자막: 모든 세션이 같은 소리를 들으므로 첫 번째 세션 것만 사용
+  if (sc.inputTranscription && sc.inputTranscription.text && s === sessions[0]) {
+    if (!cur || now - lastInputAt > GAP_MS) cur = newBubble();
+    cur.origText += sc.inputTranscription.text;
+    cur.orig.textContent = cur.origText.trim();
+    lastInputAt = now;
     scrollLog();
   }
+
+  // 통역 자막
+  if (sc.outputTranscription && sc.outputTranscription.text) {
+    if (!cur || (cur.owner && cur.owner !== s) || (cur.owner === s && now - cur.lastOut > GAP_MS * 2)) cur = newBubble();
+    if (!cur.owner) { cur.owner = s; cur.el.classList.add(s.side); cur.tag.textContent = s.tag; }
+    cur.transText += sc.outputTranscription.text;
+    cur.trans.textContent = cur.transText.trim();
+    cur.lastOut = now;
+    scrollLog();
+  }
+
+  if (sc.interrupted) diag(`${s.label}: 통역 중단 신호`);
 
   const parts = (sc.modelTurn && sc.modelTurn.parts) || [];
   for (const p of parts) if (p.inlineData && p.inlineData.data) playPcm(p.inlineData.data);
@@ -398,9 +415,13 @@ $('startBtn').onclick = async () => {
   }
 
   // 휴대폰에서 소리가 나도록, 버튼을 누른 바로 그 순간 오디오를 준비합니다.
-  micCtx = new AudioContext();
-  playCtx = new AudioContext();
-  nextPlayTime = 0;
+  audioCtx = new AudioContext();
+  audioCtx.onstatechange = () => {
+    if (!audioCtx) return;
+    diag('오디오 상태: ' + audioCtx.state);
+    if (running && audioCtx.state !== 'running' && audioCtx.state !== 'closed') audioCtx.resume().catch(() => {});
+  };
+  nextPlayTime = 0; gateUntil = 0; cur = null; lastInputAt = 0; audioChunks = 0;
 
   $('startBtn').disabled = true;
   $('setup').hidden = true; $('live').hidden = false;
@@ -408,7 +429,7 @@ $('startBtn').onclick = async () => {
   setStatus('준비 중…', 'wait');
 
   try {
-    await micCtx.resume(); await playCtx.resume();
+    await audioCtx.resume();
     await sdkReady;
     if (!GoogleGenAI) throw new Error('Gemini SDK가 준비되지 않았습니다.');
 
@@ -424,7 +445,7 @@ $('startBtn').onclick = async () => {
       gateOn = false;
       sessions = [{ label: `→${langName(mine)}`, target: mine, side: 'them', tag: `화자 → ${langName(mine)}` }];
     }
-    for (const s of sessions) Object.assign(s, { session: null, pendingOrig: '', lastIn: 0, lastOut: 0, bubble: null, retry: 0 });
+    for (const s of sessions) Object.assign(s, { session: null, retry: 0, msgCount: 0 });
 
     setStatus('마이크 켜는 중…', 'wait');
     await startMic();
@@ -452,9 +473,8 @@ async function stopAll() {
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null;
   try { workletNode && workletNode.disconnect(); } catch {}
-  try { micCtx && await micCtx.close(); } catch {}
-  try { playCtx && await playCtx.close(); } catch {}
-  micCtx = playCtx = workletNode = null;
+  const ctx = audioCtx; audioCtx = null; workletNode = null;
+  try { ctx && await ctx.close(); } catch {}
   try { wakeLock && await wakeLock.release(); } catch {}
   wakeLock = null;
   $('level').style.width = '0';
@@ -466,6 +486,7 @@ $('stopBtn').onclick = stopAll;
 // 화면을 다시 켰을 때 화면 꺼짐 방지 다시 요청
 document.addEventListener('visibilitychange', async () => {
   if (running && document.visibilityState === 'visible') {
+    try { audioCtx && audioCtx.state !== 'running' && await audioCtx.resume(); } catch {}
     try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
   }
 });
