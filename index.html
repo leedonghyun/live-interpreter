@@ -57,6 +57,18 @@
   .bubble .trans { font-size: 19px; line-height: 1.45; margin-top: 4px; }
   .msg { border-radius: 12px; padding: 12px 14px; font-size: 14px; line-height: 1.5; margin-bottom: 12px; }
   .msg.err { background: rgba(248,113,113,.12); color: #fecaca; border: 1px solid rgba(248,113,113,.4); }
+  input[type=text], input:not([type]) { width: 100%; font-size: 24px; letter-spacing: 6px; text-align: center; padding: 12px;
+    border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+  .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 6px 0 4px; }
+  .seg button { border: 1px solid var(--line); background: var(--bg); color: var(--muted); border-radius: 10px;
+    padding: 12px 4px; font-size: 15px; font-weight: 600; }
+  .seg button.active { border-color: var(--accent2); color: var(--text); background: rgba(167,139,250,.15); }
+  .hint { color: var(--muted); font-size: 13px; line-height: 1.5; margin: 10px 0 0; }
+  .roombox { text-align: center; padding: 6px 0 12px; border-bottom: 1px solid var(--line); margin-bottom: 12px; }
+  .roombox .label { color: var(--muted); font-size: 13px; }
+  .roombox .code { font-size: 46px; font-weight: 800; letter-spacing: 10px; color: var(--accent2); margin: 2px 0 6px; }
+  .roombox .who { font-size: 14px; color: var(--text); margin-top: 8px; }
+  .small-btn { border: 1px solid var(--line); background: var(--bg); color: var(--text); border-radius: 10px; padding: 8px 14px; font-size: 14px; }
   details { margin-top: 6px; }
   summary { color: var(--muted); font-size: 13px; padding: 8px 0; }
   #diag { white-space: pre-wrap; word-break: break-all; font-size: 11px; color: var(--muted);
@@ -76,7 +88,7 @@
     <div class="tabs" role="tablist">
       <button data-mode="conversation" class="active">대화</button>
       <button data-mode="listen">청취</button>
-      <button data-mode="lecture" disabled title="다음 단계에서 추가됩니다">강의 (준비 중)</button>
+      <button data-mode="lecture">강의</button>
     </div>
 
     <div class="card" data-panel="conversation">
@@ -108,14 +120,44 @@
       <select id="listenMine"></select>
     </div>
 
+    <div class="card" data-panel="lecture" hidden>
+      <h2>강의 모드</h2>
+      <p>강사 한 명이 말하면, 청취자들이 각자 폰에서 자기 언어 자막과 음성으로 듣습니다.</p>
+      <div class="seg">
+        <button data-role="speaker" class="active">📢 강의하기 (화자)</button>
+        <button data-role="listener">🎧 강의 듣기 (청취자)</button>
+      </div>
+      <div data-role-panel="speaker">
+        <label for="lecLang">강의할 언어</label>
+        <select id="lecLang"></select>
+        <p class="hint">방을 만들면 4자리 방 코드가 나옵니다. 청취자에게 코드나 링크를 알려 주세요. 청취자가 고른 언어로만 통역합니다.</p>
+      </div>
+      <div data-role-panel="listener" hidden>
+        <label for="lecRoom">방 코드 (4자리 숫자)</label>
+        <input id="lecRoom" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="0000">
+        <label for="lecMine">내 언어 (자막·음성으로 받을 언어)</label>
+        <select id="lecMine"></select>
+      </div>
+    </div>
+
     <button class="big start" id="startBtn">🎙️ 통역 시작</button>
   </section>
 
   <!-- 통역 중 화면 -->
   <section id="live" hidden>
     <div class="card">
+      <div class="roombox" id="roomBox" hidden>
+        <div class="label">방 코드</div>
+        <div class="code" id="roomCode">----</div>
+        <button class="small-btn" id="copyLink">🔗 청취자용 링크 복사</button>
+        <div class="who" id="roomWho">아직 들어온 청취자가 없습니다</div>
+      </div>
       <div class="status"><span class="dot" id="dot"></span><span id="statusText">연결 중…</span></div>
-      <div class="meter"><div id="level"></div></div>
+      <div class="meter" id="meterBox"><div id="level"></div></div>
+      <label class="check" id="ttsBox" hidden style="margin:0 0 12px">
+        <input type="checkbox" id="ttsOn" checked>
+        <span>통역 자막을 음성으로 읽어 주기 (이어폰 권장)</span>
+      </label>
       <div id="log"><div class="empty" id="empty">말씀하시면 여기에<br>원문과 통역 자막이 표시됩니다.</div></div>
     </div>
     <button class="big stop" id="stopBtn">■ 통역 끝내기</button>
@@ -132,6 +174,9 @@ const TOKEN_URL = 'https://script.google.com/macros/s/AKfycbw7Rk56I5XJLBjzX4xtQK
 const MODEL = 'gemini-3.5-live-translate-preview';
 const GAP_MS = 2200;          // 이만큼 말이 멈추면 새 자막 말풍선을 시작
 const MAX_RETRY = 5;          // 연결이 끊겼을 때 자동 재연결 횟수
+const DB = 'https://live-interpreter-4d14a-default-rtdb.asia-southeast1.firebasedatabase.app';  // 강의 모드 자막 중계소
+const MAX_LANGS = 4;          // 강의 모드에서 동시에 통역할 최대 언어 수 (무료 한도 고려)
+const LISTENER_STALE_MS = 90 * 1000;   // 이 시간 동안 소식이 없는 청취자는 나간 것으로 봄
 
 const LANGS = [
   ['ko', '한국어'], ['en', '영어'], ['ja', '일본어'], ['zh-CN', '중국어(간체)'], ['zh-TW', '중국어(번체)'],
@@ -167,6 +212,8 @@ fillSelect($('convMine'), store.get('convMine', 'ko'));
 fillSelect($('convOther'), store.get('convOther', 'en'));
 fillSelect($('listenSpeaker'), store.get('listenSpeaker', 'en'));
 fillSelect($('listenMine'), store.get('listenMine', 'ko'));
+fillSelect($('lecLang'), store.get('lecLang', 'ko'));
+fillSelect($('lecMine'), store.get('lecMine', 'en'));
 
 $('swap').onclick = () => {
   const a = $('convMine').value; $('convMine').value = $('convOther').value; $('convOther').value = a;
@@ -174,14 +221,32 @@ $('swap').onclick = () => {
 };
 
 let mode = 'conversation';
-document.querySelectorAll('.tabs button').forEach(btn => {
-  btn.onclick = () => {
-    if (btn.disabled) return;
-    mode = btn.dataset.mode;
-    document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b === btn));
-    document.querySelectorAll('[data-panel]').forEach(p => p.hidden = p.dataset.panel !== mode);
-  };
-});
+let role = 'speaker';      // 강의 모드: speaker(화자) / listener(청취자)
+function updateStartLabel() {
+  $('startBtn').textContent = mode !== 'lecture' ? '🎙️ 통역 시작'
+    : role === 'speaker' ? '📢 방 만들고 강의 시작' : '🎧 강의 듣기';
+}
+function selectMode(m) {
+  mode = m;
+  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b.dataset.mode === m));
+  document.querySelectorAll('[data-panel]').forEach(p => p.hidden = p.dataset.panel !== m);
+  updateStartLabel();
+}
+function selectRole(r) {
+  role = r;
+  document.querySelectorAll('.seg button').forEach(b => b.classList.toggle('active', b.dataset.role === r));
+  document.querySelectorAll('[data-role-panel]').forEach(p => p.hidden = p.dataset.rolePanel !== r);
+  updateStartLabel();
+}
+document.querySelectorAll('.tabs button').forEach(btn => btn.onclick = () => selectMode(btn.dataset.mode));
+document.querySelectorAll('.seg button').forEach(btn => btn.onclick = () => selectRole(btn.dataset.role));
+$('lecRoom').addEventListener('input', e => { e.target.value = e.target.value.replace(/\D/g, '').slice(0, 4); });
+
+// 청취자용 링크(?room=1234)로 들어오면 바로 강의 듣기 화면으로
+const roomParam = new URLSearchParams(location.search).get('room');
+if (roomParam && /^\d{4}$/.test(roomParam)) {
+  selectMode('lecture'); selectRole('listener'); $('lecRoom').value = roomParam;
+}
 
 // ===== Gemini SDK 불러오기 =====
 let GoogleGenAI, Modality;
@@ -422,12 +487,12 @@ async function connectSession(s) {
     },
     callbacks: {
       onopen: () => diag(`${s.label}: 연결됨`),
-      onmessage: m => handleMessage(s, m),
+      onmessage: m => (s.onMessage ? s.onMessage(m) : handleMessage(s, m)),
       onerror: e => diag(`${s.label}: 오류 ${(e && e.message) || e}`),
       onclose: e => {
         diag(`${s.label}: 연결 종료 (코드 ${e && e.code}${e && e.reason ? ', ' + e.reason : ''})`);
         s.session = null;
-        if (running) reconnect(s);
+        if (running && !s.closing && sessions.includes(s)) reconnect(s);
       }
     }
   });
@@ -437,19 +502,20 @@ async function connectSession(s) {
 async function reconnect(s) {
   if (s.reconnecting) return;
   s.reconnecting = true;
-  while (running && !s.session && s.retry < MAX_RETRY) {
+  while (running && !s.session && !s.closing && sessions.includes(s) && s.retry < MAX_RETRY) {
     s.retry++;
     setStatus(`다시 연결하는 중… (${s.retry}/${MAX_RETRY})`, 'wait');
     await new Promise(r => setTimeout(r, 800 * s.retry));
     try { await connectSession(s); } catch (e) { diag(`${s.label}: 재연결 실패 - ${e.message}`); }
   }
   s.reconnecting = false;
-  if (!running) return;
+  if (!running || s.closing || !sessions.includes(s)) return;
   if (s.session) setStatus(readyText(), 'on');
   else { showError('통역 서버에 다시 연결하지 못했습니다. 통역을 끝냈다가 다시 시작해 주세요.'); setStatus('연결 끊김', ''); }
 }
 
 function readyText() {
+  if (mode === 'lecture') return `강의 중 · ${langName(lec ? lec.lang : '')}로 말씀하세요`;
   return mode === 'conversation'
     ? `듣는 중 · ${langName($('convMine').value)} ⇄ ${langName($('convOther').value)}`
     : `듣는 중 · ${langName($('listenMine').value)}(으)로 통역`;
@@ -458,6 +524,17 @@ function readyText() {
 // ===== 시작 / 종료 =====
 $('startBtn').onclick = async () => {
   showError('');
+  if (mode === 'lecture') {
+    $('startBtn').disabled = true;
+    try { role === 'speaker' ? await startSpeaker() : await joinAsListener(); }
+    catch (e) {
+      let msg = e.message || String(e);
+      if (e.name === 'NotAllowedError') msg = '마이크 권한이 거부되었습니다. 주소창 옆 자물쇠 아이콘에서 마이크를 허용해 주세요.';
+      showError('시작하지 못했습니다: ' + msg);
+      await stopAll();
+    } finally { $('startBtn').disabled = false; }
+    return;
+  }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     showError('이 브라우저에서는 마이크를 쓸 수 없습니다. 크롬이나 사파리 최신 버전으로 https 주소에서 열어 주세요.');
     return;
@@ -468,17 +545,11 @@ $('startBtn').onclick = async () => {
   }
 
   // 휴대폰에서 소리가 나도록, 버튼을 누른 바로 그 순간 오디오를 준비합니다.
-  audioCtx = new AudioContext();
-  audioCtx.onstatechange = () => {
-    if (!audioCtx) return;
-    diag('오디오 상태: ' + audioCtx.state);
-    if (running && audioCtx.state !== 'running' && audioCtx.state !== 'closed') audioCtx.resume().catch(() => {});
-  };
+  makeAudio();
   nextPlayTime = 0; gateUntil = 0; cur = null; lastInputAt = 0; audioChunks = 0; activeSession = null; activeUntil = 0; prebuffer = PRE_MIN; lastChunkAt = 0; underrunThisRun = false;
 
   $('startBtn').disabled = true;
-  $('setup').hidden = true; $('live').hidden = false;
-  $('log').innerHTML = '<div class="empty" id="empty">말씀하시면 여기에<br>원문과 통역 자막이 표시됩니다.</div>';
+  showLive(false);
   setStatus('준비 중…', 'wait');
 
   try {
@@ -519,7 +590,24 @@ $('startBtn').onclick = async () => {
   }
 };
 
+function makeAudio() {
+  audioCtx = new AudioContext();
+  audioCtx.onstatechange = () => {
+    if (!audioCtx) return;
+    diag('오디오 상태: ' + audioCtx.state);
+    if (running && audioCtx.state !== 'running' && audioCtx.state !== 'closed') audioCtx.resume().catch(() => {});
+  };
+}
+
+function showLive(isListener) {
+  $('setup').hidden = true; $('live').hidden = false;
+  $('roomBox').hidden = true; $('ttsBox').hidden = !isListener; $('meterBox').hidden = !!isListener;
+  $('log').innerHTML = '<div class="empty" id="empty">' + (isListener ? '강사가 말하면 여기에<br>원문과 통역 자막이 표시됩니다.'
+    : '말씀하시면 여기에<br>원문과 통역 자막이 표시됩니다.') + '</div>';
+}
+
 async function stopAll() {
+  await stopLecture();
   running = false;
   for (const s of sessions) { try { s.session && s.session.close(); } catch {} s.session = null; }
   sessions = [];
@@ -535,6 +623,324 @@ async function stopAll() {
   diag('통역 종료');
 }
 $('stopBtn').onclick = stopAll;
+$('copyLink').onclick = async () => {
+  if (!lec) return;
+  const link = `${location.origin}${location.pathname}?room=${lec.room}`;
+  try { await navigator.clipboard.writeText(link); $('copyLink').textContent = '✅ 복사됨'; }
+  catch { prompt('이 링크를 복사해 청취자에게 보내 주세요', link); }
+  setTimeout(() => { $('copyLink').textContent = '🔗 청취자용 링크 복사'; }, 2000);
+};
+
+
+// =====================================================================
+// ===== 강의 모드 =====================================================
+// 중계소(Firebase Realtime Database) 구조
+//   rooms/{방코드}/meta              {lang, active, createdAt}
+//   rooms/{방코드}/listeners/{id}    {lang, ts}       청취자가 30초마다 갱신
+//   rooms/{방코드}/lines/{줄id}      {o: 원문, ts}
+//   rooms/{방코드}/tr/{언어}/{줄id}  {t: 통역문, ts}
+// =====================================================================
+let lec = null;
+
+async function fbGet(path) {
+  const r = await fetch(`${DB}/${path}.json`);
+  if (!r.ok) throw new Error('중계소 읽기 실패 (' + r.status + ')');
+  return r.json();
+}
+async function fbPut(path, value) {
+  const r = await fetch(`${DB}/${path}.json`, { method: 'PUT', body: JSON.stringify(value) });
+  if (!r.ok) throw new Error('중계소 쓰기 실패 (' + r.status + ')');
+}
+function fbBeacon(path, method, value) {   // 화면을 닫을 때도 전송되도록
+  try { fetch(`${DB}/${path}.json`, { method, body: value === undefined ? undefined : JSON.stringify(value), keepalive: true }); } catch {}
+}
+function fbStream(path, onChange) {
+  const es = new EventSource(`${DB}/${path}.json`);
+  const handle = kind => e => { try { onChange(kind, JSON.parse(e.data)); } catch (err) { diag('중계 데이터 오류: ' + err.message); } };
+  es.addEventListener('put', handle('put'));
+  es.addEventListener('patch', handle('patch'));
+  es.onerror = () => diag('중계 연결 재시도 중…');
+  lec.streams.push(es);
+  return es;
+}
+// 실시간 변경 내용을 내 쪽 복사본에 반영
+function applyChange(root, kind, msg) {
+  const segs = (msg.path || '/').split('/').filter(Boolean);
+  const setAt = (obj, path, val) => {
+    if (!path.length) return;
+    let o = obj;
+    for (let i = 0; i < path.length - 1; i++) {
+      if (typeof o[path[i]] !== 'object' || o[path[i]] === null) o[path[i]] = {};
+      o = o[path[i]];
+    }
+    const last = path[path.length - 1];
+    if (val === null) delete o[last]; else o[last] = val;
+  };
+  if (kind === 'put') {
+    if (!segs.length) {
+      for (const k of Object.keys(root)) delete root[k];
+      if (msg.data && typeof msg.data === 'object') Object.assign(root, msg.data);
+    } else setAt(root, segs, msg.data);
+  } else {
+    for (const k of Object.keys(msg.data || {})) setAt(root, [...segs, ...k.split('/').filter(Boolean)], msg.data[k]);
+  }
+}
+
+// 자막 쓰기를 0.25초씩 모아서 한 번에 보냄
+function lecQueue(subPath, value) {
+  lec.pending[subPath] = value;
+  if (!lec.flushTimer) lec.flushTimer = setTimeout(lecFlush, 250);
+}
+async function lecFlush() {
+  if (!lec) return;
+  lec.flushTimer = null;
+  const patch = lec.pending; lec.pending = {};
+  if (!Object.keys(patch).length) return;
+  try {
+    const r = await fetch(`${DB}/rooms/${lec.room}.json`, { method: 'PATCH', body: JSON.stringify(patch) });
+    if (!r.ok) diag('자막 전송 실패 (' + r.status + ')');
+  } catch (e) { diag('자막 전송 실패: ' + e.message); }
+}
+
+function speakerBaseLang(lang) { return sameLang(lang, 'en') ? 'ko' : 'en'; }
+
+function makeLectureSession(target) {
+  const s = {
+    label: `→${langName(target)}`, target, side: 'them', tag: '',
+    session: null, retry: 0, msgCount: 0, inLang: null, droppedNoted: false,
+    lineId: lec.order.length ? lec.order[lec.order.length - 1] : null, trText: '', lastOut: 0, unusedSince: 0
+  };
+  s.onMessage = m => handleLectureMessage(s, m);
+  return s;
+}
+
+// ----- 화자 -----
+async function startSpeaker() {
+  const lang = $('lecLang').value;
+  makeAudio();
+  showLive(false);
+  setStatus('방 만드는 중…', 'wait');
+  await audioCtx.resume();
+  await sdkReady;
+  if (!GoogleGenAI) throw new Error('Gemini SDK가 준비되지 않았습니다.');
+
+  // 비어 있는 4자리 방 코드 고르기
+  let code = null;
+  for (let i = 0; i < 10 && !code; i++) {
+    const c = String(1000 + Math.floor(Math.random() * 9000));
+    const meta = await fbGet(`rooms/${c}/meta`);
+    if (!meta || !meta.active || Date.now() - (meta.createdAt || 0) > 6 * 3600 * 1000) code = c;
+  }
+  if (!code) throw new Error('빈 방 코드를 찾지 못했습니다. 잠시 후 다시 시도해 주세요.');
+  await fbPut(`rooms/${code}`, { meta: { lang, active: true, createdAt: Date.now() } });
+
+  lec = { role: 'speaker', room: code, lang, streams: [], timers: [], pending: {}, flushTimer: null,
+          order: [], lines: {}, curLine: null, lastInputAt: 0, listeners: {}, need: new Set() };
+  diag(`강의방 ${code} 만듦 (강의 언어: ${langName(lang)})`);
+  $('roomBox').hidden = false; $('roomCode').textContent = code;
+
+  // 원문 자막용 기본 통로 1개 (청취자가 들어오면 언어별 통로 추가)
+  gateOn = false;
+  nextPlayTime = 0; gateUntil = 0; audioChunks = 0;
+  sessions = [makeLectureSession(speakerBaseLang(lang))];
+  sessions[0].base = true;
+
+  setStatus('마이크 켜는 중…', 'wait');
+  await startMic();
+  setStatus('통역 서버에 연결 중…', 'wait');
+  running = true;
+  await connectSession(sessions[0]);
+
+  // 청취자 목록 실시간 확인
+  fbStream(`rooms/${code}/listeners`, (kind, msg) => { applyChange(lec.listeners, kind, msg); syncLectureSessions(); });
+  lec.timers.push(setInterval(syncLectureSessions, 10000));
+  setStatus(readyText(), 'on');
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+}
+
+// 청취자들이 고른 언어에 맞춰 통역 통로를 열고 닫음
+async function syncLectureSessions() {
+  if (!lec || lec.role !== 'speaker' || !running) return;
+  const now = Date.now();
+  const counts = {};
+  for (const v of Object.values(lec.listeners)) {
+    if (!v || !v.lang || now - (v.ts || 0) > LISTENER_STALE_MS) continue;
+    counts[v.lang] = (counts[v.lang] || 0) + 1;
+  }
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  $('roomWho').textContent = total
+    ? `청취자 ${total}명 · ` + Object.entries(counts).map(([l, n]) => `${langName(l)} ${n}`).join(' · ')
+    : '아직 들어온 청취자가 없습니다';
+
+  // 강의 언어와 같은 언어 청취자는 원문 자막만 보면 되므로 통역 불필요
+  const wanted = Object.keys(counts).filter(l => !sameLang(l, lec.lang));
+  if (wanted.length > MAX_LANGS) diag(`언어가 ${wanted.length}개입니다. 무료 한도 때문에 ${MAX_LANGS}개까지만 통역합니다.`);
+  lec.need = new Set(wanted.slice(0, MAX_LANGS));
+
+  for (const l of lec.need) {
+    if (sessions.some(s => s.target === l)) continue;
+    const s = makeLectureSession(l);
+    sessions.push(s);
+    diag(`${langName(l)} 청취자 입장 → 통역 통로 추가`);
+    connectSession(s).catch(e => { diag(`${s.label}: 연결 실패 - ${e.message}`); reconnect(s); });
+  }
+  // 1분 넘게 필요 없는 통로는 닫음 (기본 통로는 유지)
+  for (const s of [...sessions]) {
+    if (s.base || lec.need.has(s.target)) { s.unusedSince = 0; continue; }
+    if (!s.unusedSince) s.unusedSince = now;
+    if (now - s.unusedSince > 60000) {
+      s.closing = true;
+      sessions = sessions.filter(x => x !== s);
+      try { s.session && s.session.close(); } catch {}
+      diag(`${langName(s.target)} 청취자 없음 → 통역 통로 닫음`);
+    }
+  }
+}
+
+function handleLectureMessage(s, m) {
+  const sc = m.serverContent;
+  if (!sc || !lec) return;
+  const now = Date.now();
+  if (s.msgCount++ < 2) diag(`${s.label}: 메시지 ${Object.keys(sc).join(', ')}`);
+
+  if (sc.inputTranscription && sc.inputTranscription.languageCode) s.inLang = sc.inputTranscription.languageCode;
+
+  // 원문: 기본 통로의 인식 결과만 사용
+  if (sc.inputTranscription && sc.inputTranscription.text && s === sessions[0]) {
+    if (!lec.curLine || now - lec.lastInputAt > GAP_MS) {
+      const id = 'L' + now;
+      lec.curLine = { id, o: '', bubble: newBubble() };
+      lec.curLine.bubble.tag.textContent = '원문';
+      lec.order.push(id); lec.lines[id] = lec.curLine;
+      if (lec.order.length > 200) delete lec.lines[lec.order.shift()];
+    }
+    lec.curLine.o += sc.inputTranscription.text;
+    lec.lastInputAt = now;
+    lec.curLine.bubble.orig.textContent = lec.curLine.o.trim();
+    scrollLog();
+    lecQueue(`lines/${lec.curLine.id}`, { o: lec.curLine.o.trim(), ts: now });
+  }
+
+  // 통역문: 이 언어를 듣는 청취자가 있을 때만 중계 (화자 폰에서는 소리를 내지 않음)
+  if (sc.outputTranscription && sc.outputTranscription.text && lec.need.has(s.target)) {
+    if (s.inLang && sameLang(s.inLang, s.target)) return;
+    if (!s.lineId || now - s.lastOut > GAP_MS * 1.5 || !lec.lines[s.lineId]) {
+      const start = s.lineId ? lec.order.indexOf(s.lineId) + 1 : Math.max(0, lec.order.length - 1);
+      const next = lec.order.slice(Math.max(0, start)).find(id => !lec.lines[id]['tr_' + s.target]);
+      s.lineId = next || (lec.curLine && lec.curLine.id);
+      s.trText = '';
+      if (!s.lineId) return;
+    }
+    s.trText += sc.outputTranscription.text;
+    s.lastOut = now;
+    const line = lec.lines[s.lineId];
+    if (line) line['tr_' + s.target] = true;
+    lecQueue(`tr/${s.target}/${s.lineId}`, { t: s.trText.trim(), ts: now });
+  }
+}
+
+// ----- 청취자 -----
+async function joinAsListener() {
+  const code = $('lecRoom').value.trim();
+  const lang = $('lecMine').value;
+  if (!/^\d{4}$/.test(code)) throw new Error('방 코드 4자리 숫자를 입력해 주세요.');
+  const meta = await fbGet(`rooms/${code}/meta`);
+  if (!meta) throw new Error(`${code}번 방을 찾을 수 없습니다. 방 코드를 확인해 주세요.`);
+  if (!meta.active) throw new Error(`${code}번 방의 강의는 이미 끝났습니다.`);
+
+  // 휴대폰에서 음성이 나오도록 버튼을 누른 순간 음성 기능을 깨워 둠
+  try { speechSynthesis.cancel(); speechSynthesis.speak(new SpeechSynthesisUtterance(' ')); } catch {}
+
+  const id = 'u' + Math.random().toString(36).slice(2, 10);
+  lec = { role: 'listener', room: code, lang, speakerLang: meta.lang, listenerId: id, streams: [], timers: [],
+          pending: {}, flushTimer: null, orig: {}, tr: {}, bubbles: {}, spoken: {}, speakTimers: {} };
+  lec.sameLang = sameLang(lang, meta.lang);
+  showLive(true);
+  running = true;
+
+  const beat = () => fbPut(`rooms/${code}/listeners/${id}`, { lang, ts: Date.now() }).catch(e => diag('입장 신호 실패: ' + e.message));
+  await beat();
+  lec.timers.push(setInterval(beat, 30000));
+
+  fbStream(`rooms/${code}/lines`, (kind, msg) => { applyChange(lec.orig, kind, msg); renderListener(); });
+  if (!lec.sameLang) fbStream(`rooms/${code}/tr/${lang}`, (kind, msg) => { applyChange(lec.tr, kind, msg); renderListener(); });
+  fbStream(`rooms/${code}/meta/active`, (kind, msg) => {
+    if (msg.path === '/' && msg.data === false) { setStatus(`${code}번 방 강의가 끝났습니다`, ''); }
+  });
+
+  setStatus(`${code}번 방 · ${langName(meta.lang)} → ${langName(lang)}`, 'on');
+  diag(`${code}번 방 입장 (${langName(meta.lang)} → ${langName(lang)})`);
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+}
+
+function renderListener() {
+  if (!lec || lec.role !== 'listener') return;
+  const ids = [...new Set([...Object.keys(lec.orig), ...Object.keys(lec.tr)])].sort().slice(-60);
+  let changed = false;
+  for (const id of ids) {
+    let b = lec.bubbles[id];
+    if (!b) {
+      b = lec.bubbles[id] = newBubble();
+      b.el.classList.add('them');
+      b.tag.textContent = lec.sameLang ? '강사' : `강사 → ${langName(lec.lang)}`;
+      b.shownO = b.shownT = '';
+      changed = true;
+    }
+    const o = (lec.orig[id] && lec.orig[id].o) || '';
+    const t = lec.sameLang ? '' : ((lec.tr[id] && lec.tr[id].t) || '');
+    if (lec.sameLang) {
+      if (o !== b.shownO) { b.trans.textContent = o; b.shownO = o; changed = true; }
+    } else {
+      if (o !== b.shownO) { b.orig.textContent = o; b.shownO = o; changed = true; }
+      if (t !== b.shownT) { b.trans.textContent = t; b.shownT = t; changed = true; scheduleSpeak(id, t); }
+    }
+  }
+  if (changed) scrollLog();
+}
+
+// 통역문이 1.2초 동안 더 바뀌지 않으면 아직 읽지 않은 부분을 음성으로 읽음
+function scheduleSpeak(id, text) {
+  clearTimeout(lec.speakTimers[id]);
+  lec.speakTimers[id] = setTimeout(() => {
+    if (!lec || !$('ttsOn').checked) return;
+    const done = lec.spoken[id] || 0;
+    const rest = text.slice(done).trim();
+    if (!rest) return;
+    lec.spoken[id] = text.length;
+    try {
+      const u = new SpeechSynthesisUtterance(rest);
+      u.lang = lec.lang;
+      u.rate = 1.05;
+      speechSynthesis.speak(u);
+    } catch (e) { diag('음성 읽기 실패: ' + e.message); }
+  }, 1200);
+}
+$('ttsOn').addEventListener('change', () => { if (!$('ttsOn').checked) try { speechSynthesis.cancel(); } catch {} });
+
+async function stopLecture() {
+  if (!lec) return;
+  const l = lec;
+  for (const es of l.streams) { try { es.close(); } catch {} }
+  for (const t of l.timers) clearInterval(t);
+  for (const t of Object.values(l.speakTimers || {})) clearTimeout(t);
+  try { speechSynthesis.cancel(); } catch {}
+  if (l.role === 'speaker') {
+    clearTimeout(l.flushTimer);
+    await lecFlush();
+    fbBeacon(`rooms/${l.room}/meta/active`, 'PUT', false);
+    diag(`강의방 ${l.room} 종료`);
+  } else {
+    fbBeacon(`rooms/${l.room}/listeners/${l.listenerId}`, 'DELETE');
+  }
+  lec = null;
+  $('roomBox').hidden = true; $('ttsBox').hidden = true; $('meterBox').hidden = false;
+}
+// 화면(탭)을 닫을 때도 방 종료/퇴장 신호를 보냄
+window.addEventListener('pagehide', () => {
+  if (!lec) return;
+  if (lec.role === 'speaker') fbBeacon(`rooms/${lec.room}/meta/active`, 'PUT', false);
+  else fbBeacon(`rooms/${lec.room}/listeners/${lec.listenerId}`, 'DELETE');
+});
 
 // 화면을 다시 켰을 때 화면 꺼짐 방지 다시 요청
 document.addEventListener('visibilitychange', async () => {
