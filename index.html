@@ -797,6 +797,10 @@ async function syncLectureSessions() {
   }
 }
 
+// 문장 끝 기호(. ? ! 。 ？ ！) 개수와 끝남 여부
+function countSentences(t) { return ((t || '').match(/[.?!。？！]+/g) || []).length; }
+function endsSentence(t) { return /[.?!。？！]["'”’)]*\s*$/.test(t || ''); }
+
 function handleLectureMessage(s, m) {
   const sc = m.serverContent;
   if (!sc || !lec) return;
@@ -830,6 +834,14 @@ function handleLectureMessage(s, m) {
       s.lineId = next || (lec.curLine && lec.curLine.id);
       s.trText = '';
       if (!s.lineId) return;
+    }
+    // 원문 줄의 문장 수만큼 통역이 채워졌고 다음 줄이 이미 있으면, 이어지는 통역은 다음 줄로 넘김
+    const cur0 = lec.lines[s.lineId];
+    const nextIdx = lec.order.indexOf(s.lineId) + 1;
+    if (cur0 && nextIdx > 0 && nextIdx < lec.order.length && endsSentence(s.trText)
+        && countSentences(s.trText) >= Math.max(1, countSentences(cur0.o))) {
+      s.lineId = lec.order[nextIdx];
+      s.trText = '';
     }
     s.trText += sc.outputTranscription.text;
     s.lastOut = now;
